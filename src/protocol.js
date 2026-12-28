@@ -6,7 +6,7 @@ export const HKDF_INFO = 'msw1-session';
 export const MAX_PAYLOAD_LEN = 32768;
 export const MAX_PROLOGUE_PAD = 512;
 export const INITIAL_STREAM_WINDOW = 1048576; // 1 MiB (BDP fix for high-RTT uploads)
-export const WINDOW_UPDATE_THRESHOLD = 262144; // 256 KiB (25% refill)
+export const WINDOW_UPDATE_THRESHOLD = 131072; // 128 KiB (fast smooth refill)
 export const MAX_CARRIER_WINDOW = 4194304; // 4 MiB
 export const MAX_ACTIVE_STREAMS = 6;
 export const FIRST_DATA_MASK_BYTES = 64;
@@ -235,7 +235,19 @@ export class CTRMaskStream {
     this.pos = 0;
   }
 
+  xorInPlaceSync(target, offset = 0, length = target.length - offset) {
+    if (this.buf.length - this.pos < length) return false;
+    const b = this.buf;
+    let p = this.pos;
+    for (let i = 0; i < length; i++) {
+      target[offset + i] ^= b[p + i];
+    }
+    this.pos = p + length;
+    return true;
+  }
+
   async xorInPlace(target, offset = 0, length = target.length - offset) {
+    if (this.xorInPlaceSync(target, offset, length)) return;
     let remaining = length;
     let idx = offset;
     while (remaining > 0) {
@@ -244,8 +256,10 @@ export class CTRMaskStream {
         await this.refill(remaining);
       }
       const take = Math.min(remaining, this.buf.length - this.pos);
+      const b = this.buf;
+      const p = this.pos;
       for (let i = 0; i < take; i++) {
-        target[idx + i] ^= this.buf[this.pos + i];
+        target[idx + i] ^= b[p + i];
       }
       this.pos += take;
       idx += take;
@@ -344,36 +358,49 @@ export class FrameDecoder {
     this.maskStream = maskStream;
     this.firstDataSet = new Set();
     this.buffer = new Uint8Array(0);
+    this.offset = 0;
     this.pendingHeader = null;
   }
 
   push(chunk) {
     if (chunk.length === 0) return;
-    this.buffer = this.buffer.length === 0 ? new Uint8Array(chunk) : concatBytes(this.buffer, chunk);
+    const unread = this.buffer.length - this.offset;
+    if (unread === 0) {
+      this.buffer = chunk;
+      this.offset = 0;
+    } else {
+      this.buffer = concatBytes(this.buffer.subarray(this.offset), chunk);
+      this.offset = 0;
+    }
   }
 
   async nextFrame() {
     if (!this.pendingHeader) {
-      if (this.buffer.length < 6) return null;
-      const hdr = this.buffer.slice(0, 6);
-      await this.maskStream.xorInPlace(hdr, 0, 6);
-      const view = new DataView(hdr.buffer);
-      const streamId = view.getUint16(0, false);
+      if (this.buffer.length - this.offset < 6) return null;
+      const hdr = this.buffer.subarray(this.offset, this.offset + 6);
+      if (!this.maskStream.xorInPlaceSync(hdr, 0, 6)) {
+        await this.maskStream.xorInPlace(hdr, 0, 6);
+      }
+      const streamId = (hdr[0] << 8) | hdr[1];
       const cmd = hdr[2];
       const flags = hdr[3];
-      const payloadLen = view.getUint16(4, false);
+      const payloadLen = (hdr[4] << 8) | hdr[5];
       if (payloadLen > MAX_PAYLOAD_LEN) {
         throw new Error(`Invalid frame payloadLen: ${payloadLen}`);
       }
       this.pendingHeader = { streamId, cmd, flags, payloadLen };
-      this.buffer = this.buffer.slice(6);
+      this.offset += 6;
     }
 
     const { streamId, cmd, flags, payloadLen } = this.pendingHeader;
-    if (this.buffer.length < payloadLen) return null;
+    if (this.buffer.length - this.offset < payloadLen) return null;
 
-    let payload = this.buffer.slice(0, payloadLen);
-    this.buffer = this.buffer.slice(payloadLen);
+    let payload = this.buffer.subarray(this.offset, this.offset + payloadLen);
+    this.offset += payloadLen;
+    if (this.offset === this.buffer.length) {
+      this.buffer = new Uint8Array(0);
+      this.offset = 0;
+    }
     this.pendingHeader = null;
 
     if (payloadLen > 0) {

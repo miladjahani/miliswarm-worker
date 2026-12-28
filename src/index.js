@@ -219,14 +219,19 @@ class BinaryChannelSession {
 
     if (cmd === CMD.DATA) {
       st.lastActive = Date.now();
-      st.recvConsumed += payload.length;
-      if (st.recvConsumed >= WINDOW_UPDATE_THRESHOLD) {
-        const inc = new Uint8Array(4);
-        new DataView(inc.buffer).setUint32(0, st.recvConsumed, false);
-        st.recvConsumed = 0;
-        this.enqueueFrame(0, streamId, CMD.WINDOW_UPDATE, 0, inc);
-      }
-      st.writeToRemote(payload);
+      // Copy payload only if needed for async write, then grant WINDOW_UPDATE strictly AFTER
+      // the remote TCP socket accepts the write (prevents CF Worker WritableStream OOM / close 1006).
+      const chunkCopy = new Uint8Array(payload);
+      st.writeToRemote(chunkCopy, () => {
+        if (st.closed || this.closed) return;
+        st.recvConsumed += chunkCopy.length;
+        if (st.recvConsumed >= WINDOW_UPDATE_THRESHOLD) {
+          const inc = new Uint8Array(4);
+          new DataView(inc.buffer).setUint32(0, st.recvConsumed, false);
+          st.recvConsumed = 0;
+          this.enqueueFrame(0, streamId, CMD.WINDOW_UPDATE, 0, inc);
+        }
+      });
     } else if (cmd === CMD.WINDOW_UPDATE && payload.length >= 4) {
       const inc = new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, false);
       st.sendWindow += inc;
@@ -282,20 +287,24 @@ class BinaryChannelSession {
       recvConsumed: 0,
       resumeRead: null,
       pendingWrites: [],
+      writeChain: Promise.resolve(),
       closed: false,
       lastActive: Date.now(),
-      writeToRemote(data) {
+      writeToRemote(data, onDone) {
         if (this.closed) return;
         if (this.writer) {
-          this.writer.write(data).catch(() => {});
+          this.writeChain = this.writeChain
+            .then(() => (this.closed ? null : this.writer.write(data)))
+            .then(() => { if (onDone) onDone(); })
+            .catch(() => {});
         } else {
-          this.pendingWrites.push(data);
+          this.pendingWrites.push({ data, onDone });
         }
       },
       closeRemoteWrite() {
-        if (this.writer) {
-          this.writer.close().catch(() => {});
-        }
+        this.writeChain = this.writeChain
+          .then(() => (this.writer ? this.writer.close().catch(() => {}) : null))
+          .catch(() => {});
       },
     };
     this.streams.set(streamId, st);
@@ -359,8 +368,8 @@ class BinaryChannelSession {
     if (spec.initData.length > 0) {
       st.writer.write(spec.initData).catch(() => {});
     }
-    for (const chunk of st.pendingWrites) {
-      st.writer.write(chunk).catch(() => {});
+    for (const item of st.pendingWrites) {
+      st.writeToRemote(item.data, item.onDone);
     }
     st.pendingWrites = [];
 
