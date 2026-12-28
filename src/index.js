@@ -229,6 +229,7 @@ class BinaryChannelSession {
     } else if (cmd === CMD.WINDOW_UPDATE && payload.length >= 4) {
       const inc = new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, false);
       st.sendWindow += inc;
+      st.inFlight = Math.max(0, st.inFlight - inc);
       this.carrierSendWindow = Math.min(MAX_CARRIER_WINDOW, this.carrierSendWindow + inc);
       if (st.resumeRead) {
         const fn = st.resumeRead;
@@ -276,6 +277,7 @@ class BinaryChannelSession {
       writer: null,
       reader: null,
       sendWindow: INITIAL_STREAM_WINDOW,
+      inFlight: 0,
       recvConsumed: 0,
       resumeRead: null,
       pendingWrites: [],
@@ -374,7 +376,7 @@ class BinaryChannelSession {
     try {
       while (!st.closed && !this.closed) {
         // Backpressure pause when credit window exhausted (prevents Worker OOM)
-        while ((st.sendWindow <= 0 || this.carrierSendWindow <= 0) && !st.closed && !this.closed) {
+        while (st.sendWindow <= 0 && !st.closed && !this.closed) {
           await new Promise((resolve) => {
             st.resumeRead = resolve;
           });
@@ -396,7 +398,8 @@ class BinaryChannelSession {
           offset += sliceLen;
 
           st.sendWindow -= sliceLen;
-          this.carrierSendWindow -= sliceLen;
+          st.inFlight += sliceLen;
+          this.carrierSendWindow = Math.max(0, this.carrierSendWindow - sliceLen);
 
           const prio = sliceLen <= 1400 ? 1 : 2;
           this.enqueueFrame(prio, st.id, CMD.DATA, 0, slice);
@@ -416,6 +419,10 @@ class BinaryChannelSession {
     if (!st) return;
     st.closed = true;
     this.streams.delete(streamId);
+    if (st.inFlight > 0) {
+      this.carrierSendWindow = Math.min(MAX_CARRIER_WINDOW, this.carrierSendWindow + st.inFlight);
+      st.inFlight = 0;
+    }
     if (st.resumeRead) {
       const fn = st.resumeRead;
       st.resumeRead = null;
