@@ -204,6 +204,7 @@ test('Deterministic cross-language test vector (Worker <-> Go parity)', async ()
 });
 
 import { FASTPATH_TAG, b64UrlEncodeAny, b64UrlDecodeAny, verifyFastPathEarlyData } from '../src/fastpath.js';
+import { formatMiliURI, parseMiliURI } from '../src/fastpath.js';
 
 test('Fast-Path v1.1 0-RTT early-data packet & cross-language vector', async () => {
   const master = await deriveMasterSecret(parseUUID(TEST_UUID));
@@ -235,4 +236,29 @@ test('Fast-Path v1.1 0-RTT early-data packet & cross-language vector', async () 
   assert.deepEqual(verified.spec.initData, initData);
   console.log('VECTOR_FP_TAG:', toHex(authTag));
   console.log('VECTOR_FP_ACK:', toHex(verified.ackTag));
+});
+
+test('mili:// URI format & round-trip parse parity', () => {
+  const uri = formatMiliURI({
+    uuid: '570eaafe-9dc4-4901-9ebc-07f8d3c310ba',
+    host: 'miliswarm-worker.s8x3h0bhga.workers.dev',
+    mode: 'fast',
+    frag: true,
+    fmin: 20,
+    fmax: 60,
+    fdelay: 10,
+    edge: '45.67.202.173:443',
+    relay: '1.2.3.4:443,5.6.7.8:443',
+    name: 'MiLi-Swarm FR',
+  });
+  assert.ok(uri.startsWith('mili://570eaafe-9dc4-4901-9ebc-07f8d3c310ba@miliswarm-worker.s8x3h0bhga.workers.dev:443?'));
+  const parsed = parseMiliURI(uri);
+  assert.equal(parsed.uuid, '570eaafe-9dc4-4901-9ebc-07f8d3c310ba');
+  assert.equal(parsed.host, 'miliswarm-worker.s8x3h0bhga.workers.dev');
+  assert.equal(parsed.port, 443);
+  assert.equal(parsed.mode, 'fast');
+  assert.equal(parsed.frag, true);
+  assert.equal(parsed.edge, '45.67.202.173:443');
+  assert.equal(parsed.relay, '1.2.3.4:443,5.6.7.8:443');
+  assert.equal(parsed.name, 'MiLi-Swarm FR');
 });

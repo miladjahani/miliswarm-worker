@@ -114,3 +114,57 @@ export function createHeadMasker(maskStream) {
     return out;
   };
 }
+
+export function formatMiliURI(opts) {
+  const {
+    uuid,
+    host,
+    port = 443,
+    mode = 'fast',
+    frag = true,
+    fmin = 20,
+    fmax = 60,
+    fdelay = 10,
+    edge = '',
+    sni = '',
+    relay = '',
+    name = 'MiLi-Swarm',
+  } = opts;
+  const params = new URLSearchParams();
+  params.set('mode', mode);
+  params.set('frag', frag ? '1' : '0');
+  if (frag) {
+    params.set('fmin', String(fmin));
+    params.set('fmax', String(fmax));
+    params.set('fdelay', String(fdelay));
+  }
+  if (edge) params.set('edge', edge);
+  if (sni && sni !== host) params.set('sni', sni);
+  if (relay) params.set('relay', relay);
+  const tag = name ? `#${encodeURIComponent(name)}` : '';
+  return `mili://${uuid}@${host}:${port}?${params.toString()}${tag}`;
+}
+
+export function parseMiliURI(raw) {
+  if (!raw || !raw.startsWith('mili://')) {
+    throw new Error('invalid mili:// scheme');
+  }
+  const normalized = 'https://' + raw.slice('mili://'.length);
+  const u = new URL(normalized);
+  const uuid = decodeURIComponent(u.username || '').trim();
+  const host = u.hostname;
+  const port = u.port ? parseInt(u.port, 10) : 443;
+  if (!uuid || !host) throw new Error('missing uuid or host');
+  const q = u.searchParams;
+  const mode = (q.get('mode') || 'fast').toLowerCase();
+  const fragRaw = q.get('frag');
+  const frag = fragRaw === null ? true : (fragRaw === '1' || fragRaw.toLowerCase() === 'true');
+  const fmin = parseInt(q.get('fmin') || '20', 10) || 20;
+  const fmax = parseInt(q.get('fmax') || '60', 10) || 60;
+  const fdelay = parseInt(q.get('fdelay') || '10', 10) || 10;
+  const edge = (q.get('edge') || '').trim();
+  const sni = (q.get('sni') || '').trim();
+  const relay = (q.get('relay') || q.get('fb') || '').trim();
+  const name = u.hash ? decodeURIComponent(u.hash.slice(1)) : 'MiLi-Swarm';
+  return { uuid, host, port, mode, frag, fmin, fmax, fdelay, edge, sni, relay, name };
+}

@@ -478,42 +478,54 @@ async function handleFastPathSession(ws, auth, env) {
   const maskOut = createHeadMasker(s2cMask);
 
   const fallbackList = [];
-  const hintEp = parseRelayEndpoint(spec.proxyHint);
-  if (hintEp) fallbackList.push(hintEp);
-  const defaultEp = parseRelayEndpoint(env.FALLBACK_HOST || env.PROXY_IP || '');
-  if (defaultEp) fallbackList.push(defaultEp);
+  const pushEndpoints = (raw) => {
+    if (!raw) return;
+    for (const part of String(raw).split(',')) {
+      const ep = parseRelayEndpoint(part.trim());
+      if (ep) fallbackList.push(ep);
+    }
+  };
+  pushEndpoints(spec.proxyHint);
+  pushEndpoints(env.FALLBACK_HOST || env.RELAY_HOST || '');
 
   let closed = false;
   let remoteSocket = null;
-  let writer = null;
-  let reader = null;
-  let pendingChunks = [];
-  let writeChain = Promise.resolve();
+  let wsController = null;
 
   const cleanup = () => {
     if (closed) return;
     closed = true;
-    try { reader?.cancel().catch(() => {}); } catch {}
-    try { writer?.close().catch(() => {}); } catch {}
+    try { wsController?.close(); } catch {}
     try { remoteSocket?.close().catch(() => {}); } catch {}
     try { ws.close(1000); } catch {}
   };
 
-  ws.addEventListener('message', (ev) => {
-    if (closed) return;
-    const raw = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : new Uint8Array(ev.data.buffer || ev.data);
-    writeChain = writeChain.then(async () => {
-      if (closed) return;
-      const chunk = await maskIn(raw);
-      if (writer) {
-        await writer.write(chunk);
-      } else {
-        pendingChunks.push(chunk);
-      }
-    }).catch(() => cleanup());
+  // Capture WS uplink messages immediately into a native ReadableStream
+  const wsReadable = new ReadableStream({
+    start(controller) {
+      wsController = controller;
+      ws.addEventListener('message', (ev) => {
+        if (closed) return;
+        const raw = ev.data instanceof ArrayBuffer
+          ? new Uint8Array(ev.data)
+          : new Uint8Array(ev.data.buffer || ev.data);
+        if (raw.length > 0) {
+          try { controller.enqueue(raw); } catch {}
+        }
+      });
+      ws.addEventListener('close', () => {
+        try { controller.close(); } catch {}
+        cleanup();
+      });
+      ws.addEventListener('error', () => {
+        try { controller.close(); } catch {}
+        cleanup();
+      });
+    },
+    cancel() {
+      cleanup();
+    },
   });
-  ws.addEventListener('close', cleanup);
-  ws.addEventListener('error', cleanup);
 
   const tryDial = async (host, port) => {
     const s = connect({ hostname: host, port });
@@ -562,39 +574,53 @@ async function handleFastPathSession(ws, auth, env) {
     return;
   }
 
-  writer = remoteSocket.writable.getWriter();
-  reader = remoteSocket.readable.getReader();
-
-  // Flush 0-RTT InitData + any buffered uplink chunks in order
-  writeChain = writeChain.then(async () => {
-    if (closed) return;
-    if (spec.initData.length > 0) {
-      await writer.write(spec.initData);
+  // Write 0-RTT InitData first (guaranteed strictly ordered before any WS message)
+  if (spec.initData.length > 0) {
+    try {
+      const initWriter = remoteSocket.writable.getWriter();
+      await initWriter.write(spec.initData);
+      initWriter.releaseLock();
+    } catch {
+      cleanup();
+      return;
     }
-    for (const c of pendingChunks) {
-      if (closed) break;
-      await writer.write(c);
-    }
-    pendingChunks = [];
-  }).catch(() => cleanup());
-
-  // Native downlink pipe (zero framing overhead, zero custom window stalls)
-  try {
-    while (!closed) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.length === 0) continue;
-      const out = await maskOut(value);
-      ws.send(out);
-    }
-  } catch {
-  } finally {
-    cleanup();
   }
+
+  // Native full-speed bidirectional pipe (workerd C++ stream pump)
+  const maskTransform = new TransformStream({
+    async transform(chunk, controller) {
+      const out = await maskIn(chunk);
+      controller.enqueue(out);
+    },
+  });
+
+  const upPipe = wsReadable
+    .pipeThrough(maskTransform)
+    .pipeTo(remoteSocket.writable)
+    .catch(() => {});
+
+  const downPipe = remoteSocket.readable
+    .pipeTo(new WritableStream({
+      async write(chunk) {
+        if (closed || !chunk || chunk.length === 0) return;
+        const out = await maskOut(chunk);
+        ws.send(out);
+      },
+      close() {
+        cleanup();
+      },
+      abort() {
+        cleanup();
+      },
+    }))
+    .catch(() => {});
+
+  await Promise.allSettled([upPipe, downPipe]);
+  cleanup();
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const upgrade = request.headers.get('upgrade');
     if (!upgrade || upgrade.toLowerCase() !== 'websocket') {
@@ -618,7 +644,10 @@ export default {
       const pair = new WebSocketPair();
       const [clientSide, serverSide] = Object.values(pair);
       serverSide.accept();
-      handleFastPathSession(serverSide, auth, env);
+      const sessionPromise = handleFastPathSession(serverSide, auth, env);
+      if (ctx && typeof ctx.waitUntil === 'function') {
+        ctx.waitUntil(sessionPromise);
+      }
       return new Response(null, { status: 101, webSocket: clientSide });
     }
 
@@ -631,8 +660,6 @@ export default {
     if (!recordNonceOnce(nonceHex)) {
       return decoyResponse(url.pathname);
     }
-
-
 
     const pair = new WebSocketPair();
     const [clientSide, serverSide] = Object.values(pair);
