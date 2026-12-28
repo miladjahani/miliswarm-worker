@@ -5,9 +5,9 @@ export const PROTOCOL_LABEL = 'mili-swarm-v1';
 export const HKDF_INFO = 'msw1-session';
 export const MAX_PAYLOAD_LEN = 32768;
 export const MAX_PROLOGUE_PAD = 512;
-export const INITIAL_STREAM_WINDOW = 262144; // 256 KiB
-export const WINDOW_UPDATE_THRESHOLD = 131072; // 128 KiB
-export const MAX_CARRIER_WINDOW = 1048576; // 1 MiB
+export const INITIAL_STREAM_WINDOW = 1048576; // 1 MiB (BDP fix for high-RTT uploads)
+export const WINDOW_UPDATE_THRESHOLD = 262144; // 256 KiB (25% refill)
+export const MAX_CARRIER_WINDOW = 4194304; // 4 MiB
 export const MAX_ACTIVE_STREAMS = 32;
 export const FIRST_DATA_MASK_BYTES = 64;
 
