@@ -90,10 +90,19 @@ export async function handleH2StreamRequest(request, auth, env, ctx) {
 
   // Pipe streaming HTTP/2 POST request body -> remoteSocket.writable
   if (request.body) {
+    // Skip optional 1-byte H2 wake preamble (0xA0) used to prevent CF edge POST buffering
+    let wakePending = request.headers.get('x-stream-wake') === '1';
     const inTransform = new TransformStream({
       async transform(chunk, controller) {
-        const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+        let bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
         if (bytes.length === 0) return;
+        if (wakePending) {
+          wakePending = false;
+          if (bytes[0] === 0xA0) {
+            bytes = bytes.subarray(1);
+            if (bytes.length === 0) return;
+          }
+        }
         const out = await maskIn(bytes);
         controller.enqueue(out);
       },
