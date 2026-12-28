@@ -8,7 +8,7 @@ export const MAX_PROLOGUE_PAD = 512;
 export const INITIAL_STREAM_WINDOW = 1048576; // 1 MiB (BDP fix for high-RTT uploads)
 export const WINDOW_UPDATE_THRESHOLD = 262144; // 256 KiB (25% refill)
 export const MAX_CARRIER_WINDOW = 4194304; // 4 MiB
-export const MAX_ACTIVE_STREAMS = 32;
+export const MAX_ACTIVE_STREAMS = 6;
 export const FIRST_DATA_MASK_BYTES = 64;
 
 export const CARRIER_MODE = {

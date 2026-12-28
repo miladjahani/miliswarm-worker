@@ -206,6 +206,7 @@ class BinaryChannelSession {
 
     if (cmd === CMD.OPEN) {
       if (this.draining || this.streams.size >= MAX_ACTIVE_STREAMS) {
+        this.enqueueFrame(0, 0, CMD.CTRL, 0, new Uint8Array([CTRL_SUB.DRAIN_NOW, 1, 0, 5]));
         this.enqueueFrame(0, streamId, CMD.RST, 0, new Uint8Array([RST_ERR.DRAINING_REJECT]));
         return;
       }
@@ -364,9 +365,11 @@ class BinaryChannelSession {
     st.pendingWrites = [];
 
     // Emit lightweight telemetry on Stream 0
-    const dialRtt = Math.min(65535, Date.now() - t0);
-    const telemetry = buildTelemetryBody(egressMode, dialRtt, this.streams.size, egressMode === 0 ? 95 : 80);
-    this.enqueueFrame(0, 0, CMD.CTRL, 0, telemetry);
+    if (this.streams.size <= 2 || egressMode === 1) {
+      const dialRtt = Math.min(65535, Date.now() - t0);
+      const telemetry = buildTelemetryBody(egressMode, dialRtt, this.streams.size, egressMode === 0 ? 95 : 80);
+      this.enqueueFrame(0, 0, CMD.CTRL, 0, telemetry);
+    }
 
     // Pump remote -> client with strict credit-based backpressure
     this.pumpRemote(st);
