@@ -504,3 +504,78 @@ export function buildTelemetryBody(egressMode, dialRttMs, activeStreams, healthS
   out[5] = Math.max(0, Math.min(100, healthScore)) & 0xff;
   return out;
 }
+
+// Signed POOL_SYNC (SPEC Section 5, SubCmd 0x06):
+// PoolVersion (4B BE) || EntryCount (1B) || [AddrType(1B) | Addr | Port(2B BE)]* || HMAC16(AuthKey, Body)
+export async function encodePoolSync(authKey, poolVersion, endpoints) {
+  const parts = [];
+  const header = new Uint8Array(5);
+  new DataView(header.buffer).setUint32(0, poolVersion >>> 0, false);
+  const limited = endpoints.slice(0, 16);
+  header[4] = limited.length;
+  parts.push(header);
+
+  for (const ep of limited) {
+    const host = ep.host;
+    const port = ep.port || 443;
+    const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (ipv4Match) {
+      const entry = new Uint8Array(1 + 4 + 2);
+      entry[0] = ADDR_TYPE.IPV4;
+      entry[1] = parseInt(ipv4Match[1], 10) & 0xff;
+      entry[2] = parseInt(ipv4Match[2], 10) & 0xff;
+      entry[3] = parseInt(ipv4Match[3], 10) & 0xff;
+      entry[4] = parseInt(ipv4Match[4], 10) & 0xff;
+      entry[5] = (port >> 8) & 0xff;
+      entry[6] = port & 0xff;
+      parts.push(entry);
+    } else {
+      const dom = textEncoder.encode(host).slice(0, 255);
+      const entry = new Uint8Array(1 + 1 + dom.length + 2);
+      entry[0] = ADDR_TYPE.DOMAIN;
+      entry[1] = dom.length;
+      entry.set(dom, 2);
+      entry[2 + dom.length] = (port >> 8) & 0xff;
+      entry[3 + dom.length] = port & 0xff;
+      parts.push(entry);
+    }
+  }
+
+  const body = concatBytes(...parts);
+  const sig = await computeHmac16(authKey, body);
+  return concatBytes(body, sig);
+}
+
+export async function decodePoolSync(authKey, raw) {
+  if (!raw || raw.length < 5 + 16) return null;
+  const body = raw.subarray(0, raw.length - 16);
+  const sig = raw.subarray(raw.length - 16);
+  const expected = await computeHmac16(authKey, body);
+  if (!timingSafeEqual(sig, expected)) return null;
+
+  const poolVersion = new DataView(body.buffer, body.byteOffset, 4).getUint32(0, false);
+  const count = body[4];
+  const entries = [];
+  let off = 5;
+  for (let i = 0; i < count && off < body.length; i++) {
+    const t = body[off++];
+    if (t === ADDR_TYPE.IPV4 && off + 6 <= body.length) {
+      const host = `${body[off]}.${body[off + 1]}.${body[off + 2]}.${body[off + 3]}`;
+      off += 4;
+      const port = (body[off] << 8) | body[off + 1];
+      off += 2;
+      entries.push({ host, port });
+    } else if (t === ADDR_TYPE.DOMAIN && off < body.length) {
+      const len = body[off++];
+      if (off + len + 2 > body.length) break;
+      const host = textDecoder.decode(body.subarray(off, off + len));
+      off += len;
+      const port = (body[off] << 8) | body[off + 1];
+      off += 2;
+      entries.push({ host, port });
+    } else {
+      break;
+    }
+  }
+  return { poolVersion, entries };
+}

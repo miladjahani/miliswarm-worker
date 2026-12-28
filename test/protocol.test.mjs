@@ -28,6 +28,7 @@ import {
   uint64BE,
   verifyClientPrologue,
 } from '../src/protocol.js';
+import { encodePoolSync, decodePoolSync } from '../src/protocol.js';
 
 function toHex(u8) {
   return Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -261,4 +262,29 @@ test('mili:// URI format & round-trip parse parity', () => {
   assert.equal(parsed.edge, '45.67.202.173:443');
   assert.equal(parsed.relay, '1.2.3.4:443,5.6.7.8:443');
   assert.equal(parsed.name, 'MiLi-Swarm FR');
+});
+
+test('Signed POOL_SYNC encode/decode + tamper rejection + cross-language vector', async () => {
+  const master = await deriveMasterSecret(parseUUID(TEST_UUID));
+  const keys = await deriveSessionKeys(master, TEST_NONCE, 58900000);
+  const endpoints = [
+    { host: '45.67.202.173', port: 443 },
+    { host: 'edge.example.com', port: 8443 },
+  ];
+  const packet = await encodePoolSync(keys.authKey, 42, endpoints);
+  console.log('# VECTOR_POOL_SYNC:', toHex(packet));
+
+  const decoded = await decodePoolSync(keys.authKey, packet);
+  assert.ok(decoded, 'valid POOL_SYNC must verify');
+  assert.equal(decoded.poolVersion, 42);
+  assert.equal(decoded.entries.length, 2);
+  assert.equal(decoded.entries[0].host, '45.67.202.173');
+  assert.equal(decoded.entries[0].port, 443);
+  assert.equal(decoded.entries[1].host, 'edge.example.com');
+  assert.equal(decoded.entries[1].port, 8443);
+
+  // Tamper 1 byte -> must reject
+  const tampered = new Uint8Array(packet);
+  tampered[0] ^= 0x01;
+  assert.equal(await decodePoolSync(keys.authKey, tampered), null);
 });

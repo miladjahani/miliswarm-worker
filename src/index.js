@@ -506,6 +506,8 @@ async function handleFastPathSession(ws, auth, env) {
       wsController = controller;
       ws.addEventListener('message', (ev) => {
         if (closed) return;
+        // Ignore Head-of-Flow Morphing decoy text frames (zero overhead on binary pipe)
+        if (typeof ev.data === 'string') return;
         const raw = ev.data instanceof ArrayBuffer
           ? new Uint8Array(ev.data)
           : new Uint8Array(ev.data.buffer || ev.data);
@@ -622,12 +624,26 @@ async function handleFastPathSession(ws, auth, env) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    const uuidStr = env.UUID || '550e8400-e29b-41d4-a716-446655440000';
+
+    // MiLi-Swarm v1.3 Mode B: Full-Duplex HTTP/2 Streaming POST (no WebSocket upgrade)
+    const clientToken = request.headers.get('x-client-token');
+    if (request.method === 'POST' && clientToken) {
+      const masterSecret = await getMasterSecret(uuidStr);
+      const rawPacket = b64UrlDecodeAny(clientToken.trim());
+      if (!rawPacket) return decoyResponse(url.pathname);
+      const auth = await verifyFastPathEarlyData(masterSecret, rawPacket);
+      if (!auth) return decoyResponse(url.pathname);
+      const h2NonceHex = Array.from(auth.nonce, (b) => b.toString(16).padStart(2, '0')).join('');
+      if (!recordNonceOnce(h2NonceHex)) return decoyResponse(url.pathname);
+      return handleH2StreamRequest(request, auth, env, ctx);
+    }
+
     const upgrade = request.headers.get('upgrade');
     if (!upgrade || upgrade.toLowerCase() !== 'websocket') {
       return decoyResponse(url.pathname);
     }
 
-    const uuidStr = env.UUID || '550e8400-e29b-41d4-a716-446655440000';
     const masterSecret = await getMasterSecret(uuidStr);
 
     // MiLi-Swarm v1.1 Fast-Path: 0-RTT Ghost Auth in Sec-WebSocket-Protocol (verified BEFORE 101!)
