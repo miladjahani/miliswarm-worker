@@ -202,3 +202,37 @@ test('Deterministic cross-language test vector (Worker <-> Go parity)', async ()
   assert.equal(master.length, 32);
   assert.equal(authTag.length, 16);
 });
+
+import { FASTPATH_TAG, b64UrlEncodeAny, b64UrlDecodeAny, verifyFastPathEarlyData } from '../src/fastpath.js';
+
+test('Fast-Path v1.1 0-RTT early-data packet & cross-language vector', async () => {
+  const master = await deriveMasterSecret(parseUUID(TEST_UUID));
+  const w = 58900000;
+  const keys = await deriveSessionKeys(master, TEST_NONCE, w);
+  const authTag = await computeHmac16(keys.authKey, concatBytes(TEST_NONCE, uint64BE(w), new Uint8Array([FASTPATH_TAG])));
+
+  const hostBytes = new TextEncoder().encode('ifconfig.me');
+  const proxyHint = new TextEncoder().encode('1.2.3.4:443');
+  const initData = new TextEncoder().encode('GET / HTTP/1.1');
+  const body = concatBytes(
+    new Uint8Array([ROUTE_HINT.AUTO, ADDR_TYPE.DOMAIN, hostBytes.length]),
+    hostBytes,
+    new Uint8Array([0x01, 0xbb, proxyHint.length]),
+    proxyHint,
+    initData,
+  );
+  const c2s = new CTRMaskStream(keys.c2sMaskKey, keys.c2sMaskIV);
+  await c2s.xorInPlace(body);
+
+  const packet = concatBytes(TEST_NONCE, authTag, body);
+  const encoded = b64UrlEncodeAny(packet);
+  const decoded = b64UrlDecodeAny(encoded);
+  const verified = await verifyFastPathEarlyData(master, decoded, w * 30 + 5);
+  assert.ok(verified);
+  assert.equal(verified.spec.host, 'ifconfig.me');
+  assert.equal(verified.spec.port, 443);
+  assert.equal(verified.spec.proxyHint, '1.2.3.4:443');
+  assert.deepEqual(verified.spec.initData, initData);
+  console.log('VECTOR_FP_TAG:', toHex(authTag));
+  console.log('VECTOR_FP_ACK:', toHex(verified.ackTag));
+});

@@ -1,0 +1,116 @@
+// MiLi-Swarm v1.1 Fast-Path (0-RTT Sec-WebSocket-Protocol + Native Pipe)
+// Zero-dependency WebCrypto implementation shared between Cloudflare Workers and Node tests.
+
+import {
+  ADDR_TYPE,
+  FIRST_DATA_MASK_BYTES,
+  CTRMaskStream,
+  computeHmac16,
+  concatBytes,
+  deriveSessionKeys,
+  timingSafeEqual,
+  uint64BE,
+} from './protocol.js';
+
+export const FASTPATH_TAG = 0x11;
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+export function b64UrlDecodeAny(str) {
+  if (!str || !/^[A-Za-z0-9_-]+$/.test(str)) return null;
+  const padLen = (4 - (str.length % 4)) % 4;
+  const b64 = str.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat(padLen);
+  try {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+export function b64UrlEncodeAny(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export function decodeFastPathBody(body) {
+  if (body.length < 7) throw new Error('fastpath body too short');
+  const routeHint = body[0];
+  const addrType = body[1];
+  let off = 2;
+  let host = '';
+
+  if (addrType === ADDR_TYPE.IPV4) {
+    if (body.length < off + 4 + 3) throw new Error('fastpath ipv4 truncated');
+    host = `${body[off]}.${body[off + 1]}.${body[off + 2]}.${body[off + 3]}`;
+    off += 4;
+  } else if (addrType === ADDR_TYPE.DOMAIN) {
+    const len = body[off++];
+    if (body.length < off + len + 3) throw new Error('fastpath domain truncated');
+    host = textDecoder.decode(body.subarray(off, off + len));
+    off += len;
+  } else if (addrType === ADDR_TYPE.IPV6) {
+    if (body.length < off + 16 + 3) throw new Error('fastpath ipv6 truncated');
+    const parts = [];
+    const view = new DataView(body.buffer, body.byteOffset + off, 16);
+    for (let i = 0; i < 8; i++) parts.push(view.getUint16(i * 2, false).toString(16));
+    host = `[${parts.join(':')}]`;
+    off += 16;
+  } else {
+    throw new Error(`unsupported addrType: ${addrType}`);
+  }
+
+  const port = (body[off] << 8) | body[off + 1];
+  off += 2;
+
+  const proxyHintLen = body[off++];
+  if (body.length < off + proxyHintLen) throw new Error('fastpath proxyHint truncated');
+  const proxyHint = proxyHintLen > 0 ? textDecoder.decode(body.subarray(off, off + proxyHintLen)) : '';
+  off += proxyHintLen;
+
+  const initData = body.slice(off);
+  return { routeHint, addrType, host, port, proxyHint, initData };
+}
+
+export async function verifyFastPathEarlyData(masterSecret, rawPacket, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!rawPacket || rawPacket.length < 39) return null;
+  const nonce = rawPacket.slice(0, 16);
+  const authTag = rawPacket.slice(16, 32);
+  const wNow = Math.floor(nowSec / 30);
+
+  for (const w of [wNow, wNow - 1, wNow + 1]) {
+    if (w < 0) continue;
+    const keys = await deriveSessionKeys(masterSecret, nonce, w);
+    const macInput = concatBytes(nonce, uint64BE(w), new Uint8Array([FASTPATH_TAG]));
+    const expected = await computeHmac16(keys.authKey, macInput);
+    if (timingSafeEqual(authTag, expected)) {
+      const c2sMask = new CTRMaskStream(keys.c2sMaskKey, keys.c2sMaskIV);
+      const s2cMask = new CTRMaskStream(keys.s2cMaskKey, keys.s2cMaskIV);
+      await c2sMask.init();
+      await s2cMask.init();
+
+      const body = rawPacket.slice(32);
+      await c2sMask.xorInPlace(body, 0, body.length);
+      const spec = decodeFastPathBody(body);
+
+      const ackTag = await computeHmac16(keys.authKey, concatBytes(textEncoder.encode('ack11'), nonce));
+      return { nonce, keys, c2sMask, s2cMask, ackTag, spec };
+    }
+  }
+  return null;
+}
+
+export function createHeadMasker(maskStream) {
+  let remaining = FIRST_DATA_MASK_BYTES;
+  return async (chunk) => {
+    if (remaining <= 0 || chunk.length === 0) return chunk;
+    const n = Math.min(remaining, chunk.length);
+    const out = new Uint8Array(chunk);
+    await maskStream.xorInPlace(out, 0, n);
+    remaining -= n;
+    return out;
+  };
+}

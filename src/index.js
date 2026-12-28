@@ -2,6 +2,7 @@
 // Zero external dependencies, WebCrypto native, Direct-First + Fallback Dialer.
 
 import { connect } from 'cloudflare:sockets';
+import { b64UrlDecodeAny, createHeadMasker, verifyFastPathEarlyData } from './fastpath.js';
 import {
   CAPS,
   CMD,
@@ -470,12 +471,155 @@ async function getMasterSecret(uuidStr) {
   return cachedMasterSecret;
 }
 
+
+async function handleFastPathSession(ws, auth, env) {
+  const { spec, c2sMask, s2cMask, ackTag } = auth;
+  const maskIn = createHeadMasker(c2sMask);
+  const maskOut = createHeadMasker(s2cMask);
+
+  const fallbackList = [];
+  const hintEp = parseRelayEndpoint(spec.proxyHint);
+  if (hintEp) fallbackList.push(hintEp);
+  const defaultEp = parseRelayEndpoint(env.FALLBACK_HOST || env.PROXY_IP || '');
+  if (defaultEp) fallbackList.push(defaultEp);
+
+  let closed = false;
+  let remoteSocket = null;
+  let writer = null;
+  let reader = null;
+  let pendingChunks = [];
+  let writeChain = Promise.resolve();
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    try { reader?.cancel().catch(() => {}); } catch {}
+    try { writer?.close().catch(() => {}); } catch {}
+    try { remoteSocket?.close().catch(() => {}); } catch {}
+    try { ws.close(1000); } catch {}
+  };
+
+  ws.addEventListener('message', (ev) => {
+    if (closed) return;
+    const raw = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : new Uint8Array(ev.data.buffer || ev.data);
+    writeChain = writeChain.then(async () => {
+      if (closed) return;
+      const chunk = await maskIn(raw);
+      if (writer) {
+        await writer.write(chunk);
+      } else {
+        pendingChunks.push(chunk);
+      }
+    }).catch(() => cleanup());
+  });
+  ws.addEventListener('close', cleanup);
+  ws.addEventListener('error', cleanup);
+
+  const tryDial = async (host, port) => {
+    const s = connect({ hostname: host, port });
+    await s.opened;
+    return s;
+  };
+
+  try {
+    if (spec.routeHint === ROUTE_HINT.FORCE_PROXY && fallbackList.length > 0) {
+      remoteSocket = await tryDial(fallbackList[0].host, fallbackList[0].port);
+    } else {
+      try {
+        remoteSocket = await tryDial(spec.host, spec.port);
+      } catch {
+        if (spec.routeHint === ROUTE_HINT.FORCE_DIRECT || fallbackList.length === 0) {
+          throw new Error('dial_failed');
+        }
+        let lastErr = null;
+        for (const fb of fallbackList) {
+          try {
+            remoteSocket = await tryDial(fb.host, fb.port);
+            lastErr = null;
+            break;
+          } catch (e) {
+            lastErr = e;
+          }
+        }
+        if (lastErr) throw lastErr;
+      }
+    }
+  } catch {
+    cleanup();
+    return;
+  }
+
+  if (closed) {
+    remoteSocket.close().catch(() => {});
+    return;
+  }
+
+  // Send 16-byte ServerAckTag immediately
+  try {
+    ws.send(ackTag);
+  } catch {
+    cleanup();
+    return;
+  }
+
+  writer = remoteSocket.writable.getWriter();
+  reader = remoteSocket.readable.getReader();
+
+  // Flush 0-RTT InitData + any buffered uplink chunks in order
+  writeChain = writeChain.then(async () => {
+    if (closed) return;
+    if (spec.initData.length > 0) {
+      await writer.write(spec.initData);
+    }
+    for (const c of pendingChunks) {
+      if (closed) break;
+      await writer.write(c);
+    }
+    pendingChunks = [];
+  }).catch(() => cleanup());
+
+  // Native downlink pipe (zero framing overhead, zero custom window stalls)
+  try {
+    while (!closed) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.length === 0) continue;
+      const out = await maskOut(value);
+      ws.send(out);
+    }
+  } catch {
+  } finally {
+    cleanup();
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const upgrade = request.headers.get('upgrade');
     if (!upgrade || upgrade.toLowerCase() !== 'websocket') {
       return decoyResponse(url.pathname);
+    }
+
+    const uuidStr = env.UUID || '550e8400-e29b-41d4-a716-446655440000';
+    const masterSecret = await getMasterSecret(uuidStr);
+
+    // MiLi-Swarm v1.1 Fast-Path: 0-RTT Ghost Auth in Sec-WebSocket-Protocol (verified BEFORE 101!)
+    const earlyHdr = request.headers.get('sec-websocket-protocol');
+    if (earlyHdr) {
+      const rawPacket = b64UrlDecodeAny(earlyHdr.trim());
+      if (!rawPacket) return decoyResponse(url.pathname);
+      const auth = await verifyFastPathEarlyData(masterSecret, rawPacket);
+      if (!auth) return decoyResponse(url.pathname);
+
+      const fpNonceHex = Array.from(auth.nonce, (b) => b.toString(16).padStart(2, '0')).join('');
+      if (!recordNonceOnce(fpNonceHex)) return decoyResponse(url.pathname);
+
+      const pair = new WebSocketPair();
+      const [clientSide, serverSide] = Object.values(pair);
+      serverSide.accept();
+      handleFastPathSession(serverSide, auth, env);
+      return new Response(null, { status: 101, webSocket: clientSide });
     }
 
     const nonce = extractStegoNonce(url, request.headers.get('cookie'));
@@ -488,8 +632,7 @@ export default {
       return decoyResponse(url.pathname);
     }
 
-    const uuidStr = env.UUID || '550e8400-e29b-41d4-a716-446655440000';
-    const masterSecret = await getMasterSecret(uuidStr);
+
 
     const pair = new WebSocketPair();
     const [clientSide, serverSide] = Object.values(pair);
