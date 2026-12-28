@@ -537,7 +537,20 @@ async function handleFastPathSession(ws, auth, env) {
 
   try {
     if (spec.routeHint === ROUTE_HINT.FORCE_PROXY && fallbackList.length > 0) {
-      remoteSocket = await tryDial(fallbackList[0].host, fallbackList[0].port);
+      let lastErr = null;
+      for (const fb of fallbackList) {
+        try {
+          remoteSocket = await tryDial(fb.host, fb.port);
+          lastErr = null;
+          break;
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+      if (lastErr) {
+        // Last resort: try direct if all relays failed
+        remoteSocket = await tryDial(spec.host, spec.port);
+      }
     } else {
       try {
         remoteSocket = await tryDial(spec.host, spec.port);
