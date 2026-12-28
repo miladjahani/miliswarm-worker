@@ -1,0 +1,9 @@
+{
+  "name": "miliswarm-worker",
+  "version": "1.0.0-poc",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/protocol.test.mjs"
+  }
+}

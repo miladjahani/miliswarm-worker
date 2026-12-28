@@ -1,0 +1,479 @@
+// MiLi-Swarm v1.0 Protocol Core (Zero-Dependency WebCrypto)
+// Shared between Cloudflare Workers runtime and Node.js 18+ test suite.
+
+export const PROTOCOL_LABEL = 'mili-swarm-v1';
+export const HKDF_INFO = 'msw1-session';
+export const MAX_PAYLOAD_LEN = 32768;
+export const MAX_PROLOGUE_PAD = 512;
+export const INITIAL_STREAM_WINDOW = 262144; // 256 KiB
+export const WINDOW_UPDATE_THRESHOLD = 131072; // 128 KiB
+export const MAX_CARRIER_WINDOW = 1048576; // 1 MiB
+export const MAX_ACTIVE_STREAMS = 32;
+export const FIRST_DATA_MASK_BYTES = 64;
+
+export const CARRIER_MODE = {
+  WS_BINARY: 0x01,
+  H2_SPLIT: 0x02,
+};
+
+export const CAPS = {
+  ZERO_RTT: 0x01,
+  MORPH_HEAD: 0x02,
+  POOL_SYNC: 0x04,
+  STATEFUL: 0x08,
+};
+
+export const CMD = {
+  OPEN: 0x01,
+  DATA: 0x02,
+  WINDOW_UPDATE: 0x03,
+  FIN: 0x04,
+  RST: 0x05,
+  CTRL: 0x06,
+  MORPH: 0x07,
+};
+
+export const FLAGS = {
+  PADDED: 0x01,
+  FULL_MASK: 0x02,
+  URGENT: 0x04,
+};
+
+export const PROTO = {
+  TCP: 0x01,
+  UDP: 0x02,
+};
+
+export const ROUTE_HINT = {
+  AUTO: 0x00,
+  FORCE_DIRECT: 0x01,
+  FORCE_PROXY: 0x02,
+  LOW_LATENCY: 0x04,
+};
+
+export const ADDR_TYPE = {
+  IPV4: 0x01,
+  DOMAIN: 0x02,
+  IPV6: 0x03,
+};
+
+export const RST_ERR = {
+  NORMAL: 0x00,
+  DIAL_FAIL: 0x01,
+  PROXY_DEAD: 0x02,
+  WINDOW_VIOLATION: 0x03,
+  IDLE_TIMEOUT: 0x04,
+  DRAINING_REJECT: 0x05,
+};
+
+export const CTRL_SUB = {
+  PING: 0x01,
+  PONG: 0x02,
+  DRAIN_NOW: 0x03,
+  PROXY_HINT: 0x04,
+  TELEMETRY: 0x05,
+  POOL_SYNC: 0x06,
+};
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+export function parseUUID(uuidStr) {
+  const hex = String(uuidStr || '').replace(/-/g, '').trim().toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(hex)) {
+    throw new Error('Invalid UUID format');
+  }
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+export function concatBytes(...arrays) {
+  let total = 0;
+  for (const a of arrays) total += a.length;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const a of arrays) {
+    out.set(a, offset);
+    offset += a.length;
+  }
+  return out;
+}
+
+export function uint64BE(val) {
+  const buf = new Uint8Array(8);
+  const view = new DataView(buf.buffer);
+  view.setBigUint64(0, BigInt(val), false);
+  return buf;
+}
+
+export function base64UrlDecode(str) {
+  if (!/^[A-Za-z0-9_-]{22}$/.test(str)) return null;
+  const b64 = str.replace(/-/g, '+').replace(/_/g, '/') + '==';
+  const bin = atob(b64);
+  if (bin.length !== 16) return null;
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export function base64UrlEncode(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export function extractStegoNonce(urlObj, cookieHeader) {
+  // Template 1: /assets/chunks/<22-char-nonce>.js
+  const pathMatch = urlObj.pathname.match(/\/assets\/chunks\/([A-Za-z0-9_-]{22})\.js$/);
+  if (pathMatch) {
+    const n = base64UrlDecode(pathMatch[1]);
+    if (n) return n;
+  }
+  // Template 2: ?v=<22-char-nonce>
+  const vParam = urlObj.searchParams.get('v');
+  if (vParam) {
+    const n = base64UrlDecode(vParam);
+    if (n) return n;
+  }
+  // Template 3: Cookie: _msid=<22-char-nonce>
+  if (cookieHeader) {
+    const cookieMatch = cookieHeader.match(/(?:^|;\s*)_msid=([A-Za-z0-9_-]{22})(?:;|$)/);
+    if (cookieMatch) {
+      const n = base64UrlDecode(cookieMatch[1]);
+      if (n) return n;
+    }
+  }
+  return null;
+}
+
+export function timingSafeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+export async function deriveMasterSecret(uuidBytes) {
+  const label = textEncoder.encode(PROTOCOL_LABEL);
+  const input = concatBytes(uuidBytes, label);
+  const digest = await crypto.subtle.digest('SHA-256', input);
+  return new Uint8Array(digest);
+}
+
+export async function deriveSessionKeys(masterSecret, nonce16, timeWindow) {
+  const salt = concatBytes(nonce16, uint64BE(timeWindow));
+  const info = textEncoder.encode(HKDF_INFO);
+  const baseKey = await crypto.subtle.importKey('raw', masterSecret, 'HKDF', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'HKDF', hash: 'SHA-256', salt, info },
+    baseKey,
+    96 * 8,
+  );
+  const km = new Uint8Array(bits);
+  return {
+    authKey: km.slice(0, 32),
+    c2sMaskKey: km.slice(32, 48),
+    c2sMaskIV: km.slice(48, 64),
+    s2cMaskKey: km.slice(64, 80),
+    s2cMaskIV: km.slice(80, 96),
+  };
+}
+
+export async function computeHmac16(keyBytes, data) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    keyBytes,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, data);
+  return new Uint8Array(sig).slice(0, 16);
+}
+
+function addCounterBE128(counter16, blocks) {
+  let carry = blocks;
+  for (let i = 15; i >= 0 && carry > 0; i--) {
+    const sum = counter16[i] + (carry & 0xff);
+    counter16[i] = sum & 0xff;
+    carry = (carry >>> 8) + (sum >>> 8);
+  }
+}
+
+export class CTRMaskStream {
+  constructor(keyBytes, iv16) {
+    this.keyBytes = keyBytes;
+    this.counter = new Uint8Array(iv16);
+    this.cryptoKey = null;
+    this.buf = new Uint8Array(0);
+    this.pos = 0;
+  }
+
+  async init() {
+    if (!this.cryptoKey) {
+      this.cryptoKey = await crypto.subtle.importKey('raw', this.keyBytes, 'AES-CTR', false, ['encrypt']);
+    }
+    return this;
+  }
+
+  async refill(minBytes) {
+    await this.init();
+    const chunkSize = Math.max(65536, Math.ceil(minBytes / 16) * 16);
+    const zeros = new Uint8Array(chunkSize);
+    const encrypted = await crypto.subtle.encrypt(
+      { name: 'AES-CTR', counter: new Uint8Array(this.counter), length: 128 },
+      this.cryptoKey,
+      zeros,
+    );
+    addCounterBE128(this.counter, chunkSize / 16);
+    this.buf = new Uint8Array(encrypted);
+    this.pos = 0;
+  }
+
+  async xorInPlace(target, offset = 0, length = target.length - offset) {
+    let remaining = length;
+    let idx = offset;
+    while (remaining > 0) {
+      const avail = this.buf.length - this.pos;
+      if (avail === 0) {
+        await this.refill(remaining);
+      }
+      const take = Math.min(remaining, this.buf.length - this.pos);
+      for (let i = 0; i < take; i++) {
+        target[idx + i] ^= this.buf[this.pos + i];
+      }
+      this.pos += take;
+      idx += take;
+      remaining -= take;
+    }
+  }
+}
+
+export async function verifyClientPrologue(masterSecret, nonce16, prologueBuf, nowSec = Math.floor(Date.now() / 1000)) {
+  if (prologueBuf.length < 20) return null;
+  const authTag = prologueBuf.slice(0, 16);
+  const wNow = Math.floor(nowSec / 30);
+
+  for (const w of [wNow, wNow - 1, wNow + 1]) {
+    if (w < 0) continue;
+    const keys = await deriveSessionKeys(masterSecret, nonce16, w);
+    const c2sMask = new CTRMaskStream(keys.c2sMaskKey, keys.c2sMaskIV);
+    const meta = prologueBuf.slice(16, 20);
+    await c2sMask.xorInPlace(meta);
+
+    const carrierMode = meta[0];
+    const clientCaps = meta[1];
+    const padLen = (meta[2] << 8) | meta[3];
+    if (padLen > MAX_PROLOGUE_PAD) continue;
+
+    const macInput = concatBytes(nonce16, uint64BE(w), new Uint8Array([carrierMode, clientCaps]));
+    const expectedTag = await computeHmac16(keys.authKey, macInput);
+
+    if (timingSafeEqual(authTag, expectedTag)) {
+      const totalPrologueLen = 20 + padLen;
+      if (prologueBuf.length < totalPrologueLen) {
+        return { incomplete: true, needed: totalPrologueLen };
+      }
+      const s2cMask = new CTRMaskStream(keys.s2cMaskKey, keys.s2cMaskIV);
+      await s2cMask.init();
+      return {
+        incomplete: false,
+        timeWindow: w,
+        carrierMode,
+        clientCaps,
+        prologueLen: totalPrologueLen,
+        keys,
+        c2sMask,
+        s2cMask,
+      };
+    }
+  }
+  return null;
+}
+
+export async function buildServerPrologue(keys, nonce16, s2cMask, serverCaps, softTTLSec) {
+  const ackInput = concatBytes(textEncoder.encode('ack'), nonce16);
+  const ackTag = await computeHmac16(keys.authKey, ackInput);
+  const meta = new Uint8Array([serverCaps & 0xff, softTTLSec & 0xff]);
+  await s2cMask.xorInPlace(meta);
+  return concatBytes(ackTag, meta);
+}
+
+export async function encodeFrame(maskStream, firstDataSet, streamId, cmd, flags, payload = new Uint8Array(0)) {
+  if (payload.length > MAX_PAYLOAD_LEN) {
+    throw new Error(`Payload too large: ${payload.length}`);
+  }
+  const out = new Uint8Array(6 + payload.length);
+  const view = new DataView(out.buffer);
+  view.setUint16(0, streamId, false);
+  out[2] = cmd;
+  out[3] = flags;
+  view.setUint16(4, payload.length, false);
+  if (payload.length > 0) {
+    out.set(payload, 6);
+  }
+
+  // Mask 6-byte header
+  await maskStream.xorInPlace(out, 0, 6);
+
+  // Mask payload according to CPU-optimal policy
+  if (payload.length > 0) {
+    if (
+      cmd === CMD.OPEN ||
+      cmd === CMD.CTRL ||
+      cmd === CMD.WINDOW_UPDATE ||
+      cmd === CMD.RST ||
+      (flags & FLAGS.FULL_MASK) !== 0
+    ) {
+      await maskStream.xorInPlace(out, 6, payload.length);
+    } else if (cmd === CMD.DATA && !firstDataSet.has(streamId)) {
+      firstDataSet.add(streamId);
+      await maskStream.xorInPlace(out, 6, Math.min(FIRST_DATA_MASK_BYTES, payload.length));
+    }
+  }
+  return out;
+}
+
+export class FrameDecoder {
+  constructor(maskStream) {
+    this.maskStream = maskStream;
+    this.firstDataSet = new Set();
+    this.buffer = new Uint8Array(0);
+    this.pendingHeader = null;
+  }
+
+  push(chunk) {
+    if (chunk.length === 0) return;
+    this.buffer = this.buffer.length === 0 ? new Uint8Array(chunk) : concatBytes(this.buffer, chunk);
+  }
+
+  async nextFrame() {
+    if (!this.pendingHeader) {
+      if (this.buffer.length < 6) return null;
+      const hdr = this.buffer.slice(0, 6);
+      await this.maskStream.xorInPlace(hdr, 0, 6);
+      const view = new DataView(hdr.buffer);
+      const streamId = view.getUint16(0, false);
+      const cmd = hdr[2];
+      const flags = hdr[3];
+      const payloadLen = view.getUint16(4, false);
+      if (payloadLen > MAX_PAYLOAD_LEN) {
+        throw new Error(`Invalid frame payloadLen: ${payloadLen}`);
+      }
+      this.pendingHeader = { streamId, cmd, flags, payloadLen };
+      this.buffer = this.buffer.slice(6);
+    }
+
+    const { streamId, cmd, flags, payloadLen } = this.pendingHeader;
+    if (this.buffer.length < payloadLen) return null;
+
+    let payload = this.buffer.slice(0, payloadLen);
+    this.buffer = this.buffer.slice(payloadLen);
+    this.pendingHeader = null;
+
+    if (payloadLen > 0) {
+      if (
+        cmd === CMD.OPEN ||
+        cmd === CMD.CTRL ||
+        cmd === CMD.WINDOW_UPDATE ||
+        cmd === CMD.RST ||
+        (flags & FLAGS.FULL_MASK) !== 0
+      ) {
+        await this.maskStream.xorInPlace(payload, 0, payloadLen);
+      } else if (cmd === CMD.DATA && !this.firstDataSet.has(streamId)) {
+        this.firstDataSet.add(streamId);
+        await this.maskStream.xorInPlace(payload, 0, Math.min(FIRST_DATA_MASK_BYTES, payloadLen));
+      }
+
+      if (cmd === CMD.DATA && (flags & FLAGS.PADDED) !== 0) {
+        const padLen = payload[payload.length - 1];
+        if (padLen + 1 > payload.length) {
+          throw new Error('Invalid DATA padding length');
+        }
+        payload = payload.slice(0, payload.length - 1 - padLen);
+      }
+    }
+
+    return { streamId, cmd, flags, payload };
+  }
+}
+
+export function decodeOpenPayload(payload) {
+  if (payload.length < 6) throw new Error('OPEN payload too short');
+  const proto = payload[0];
+  const routeHint = payload[1];
+  const addrType = payload[2];
+  let offset = 3;
+  let host = '';
+
+  if (addrType === ADDR_TYPE.IPV4) {
+    if (payload.length < offset + 4 + 2) throw new Error('OPEN IPv4 truncated');
+    host = `${payload[offset]}.${payload[offset + 1]}.${payload[offset + 2]}.${payload[offset + 3]}`;
+    offset += 4;
+  } else if (addrType === ADDR_TYPE.DOMAIN) {
+    const len = payload[offset++];
+    if (payload.length < offset + len + 2) throw new Error('OPEN Domain truncated');
+    host = textDecoder.decode(payload.slice(offset, offset + len));
+    offset += len;
+  } else if (addrType === ADDR_TYPE.IPV6) {
+    if (payload.length < offset + 16 + 2) throw new Error('OPEN IPv6 truncated');
+    const parts = [];
+    const view = new DataView(payload.buffer, payload.byteOffset + offset, 16);
+    for (let i = 0; i < 8; i++) {
+      parts.push(view.getUint16(i * 2, false).toString(16));
+    }
+    host = `[${parts.join(':')}]`;
+    offset += 16;
+  } else {
+    throw new Error(`Unsupported AddrType: ${addrType}`);
+  }
+
+  const port = (payload[offset] << 8) | payload[offset + 1];
+  offset += 2;
+  const initData = payload.slice(offset);
+  return { proto, routeHint, addrType, host, port, initData };
+}
+
+export function parseProxyHintBody(body) {
+  if (body.length < 1) return [];
+  const count = Math.min(body[0], 3);
+  let offset = 1;
+  const list = [];
+  for (let i = 0; i < count && offset < body.length; i++) {
+    const addrType = body[offset++];
+    let host = '';
+    if (addrType === ADDR_TYPE.IPV4) {
+      if (offset + 6 > body.length) break;
+      host = `${body[offset]}.${body[offset + 1]}.${body[offset + 2]}.${body[offset + 3]}`;
+      offset += 4;
+    } else if (addrType === ADDR_TYPE.DOMAIN) {
+      if (offset + 1 > body.length) break;
+      const len = body[offset++];
+      if (offset + len + 2 > body.length) break;
+      host = textDecoder.decode(body.slice(offset, offset + len));
+      offset += len;
+    } else {
+      break;
+    }
+    const port = (body[offset] << 8) | body[offset + 1];
+    offset += 2;
+    list.push({ host, port });
+  }
+  return list;
+}
+
+export function buildTelemetryBody(egressMode, dialRttMs, activeStreams, healthScore) {
+  const out = new Uint8Array(6);
+  out[0] = CTRL_SUB.TELEMETRY;
+  out[1] = egressMode & 0xff;
+  out[2] = (dialRttMs >> 8) & 0xff;
+  out[3] = dialRttMs & 0xff;
+  out[4] = activeStreams & 0xff;
+  out[5] = Math.max(0, Math.min(100, healthScore)) & 0xff;
+  return out;
+}

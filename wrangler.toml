@@ -1,0 +1,7 @@
+name = "miliswarm-worker"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+UUID = "550e8400-e29b-41d4-a716-446655440000"
+FALLBACK_HOST = ""
