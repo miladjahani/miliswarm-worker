@@ -208,7 +208,10 @@ function runXhttpStreamCore(bodyReader, initialRemainder, wakeStrip, resolveAuth
             let ackSent = false;
             let chunkCount = 0;
             const reader = sock.readable.getReader();
-            const watchdog = allowRetry
+            // Only defer ackTag/watchdog when early initData was already sent; otherwise client
+            // waits for HTTP 200 + ackTag before sending its first bytes (prevents H2 stream-one deadlock).
+            const canInspectFirstByte = allowRetry && spec.initData.length > 0;
+            const watchdog = canInspectFirstByte
               ? setTimeout(() => {
                   if (!receivedAny && !closed && remoteSocket === sock) {
                     try { sock.close?.().catch(() => {}); } catch {}
@@ -223,8 +226,7 @@ function runXhttpStreamCore(bodyReader, initialRemainder, wakeStrip, resolveAuth
               }
             };
 
-            // If we're on the final candidate (no retry), send ackTag immediately for 0-RTT responsiveness
-            if (!allowRetry) {
+            if (!canInspectFirstByte) {
               ensureAck();
             }
 
@@ -234,7 +236,7 @@ function runXhttpStreamCore(bodyReader, initialRemainder, wakeStrip, resolveAuth
                 if (done) break;
                 if (value && value.byteLength > 0) {
                   touchIdle();
-                  if (!receivedAny && allowRetry && isTlsFatalAlert(value)) {
+                  if (!receivedAny && canInspectFirstByte && isTlsFatalAlert(value)) {
                     break;
                   }
                   if (!receivedAny) {
