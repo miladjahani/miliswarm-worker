@@ -288,3 +288,38 @@ test('Signed POOL_SYNC encode/decode + tamper rejection + cross-language vector'
   tampered[0] ^= 0x01;
   assert.equal(await decodePoolSync(keys.authKey, tampered), null);
 });
+
+test('XHTTP stream-one in-body frame parse + URI parity', async () => {
+  const { formatMiliURI, parseMiliURI } = await import('../src/fastpath.js');
+  const uri = formatMiliURI({
+    uuid: '550e8400-e29b-41d4-a716-446655440000',
+    host: 'example-worker.workers.dev',
+    port: 443,
+    mode: 'xhttp',
+    path: '/xhttp/550e8400',
+    xpad: '100-1000',
+    edge: '104.18.0.6',
+    name: 'XHTTP Swarm',
+  });
+  const parsed = parseMiliURI(uri);
+  assert.equal(parsed.mode, 'xhttp');
+  assert.equal(parsed.path, '/xhttp/550e8400');
+  assert.equal(parsed.xpad, '100-1000');
+  assert.equal(parsed.fmin, 10);
+  assert.equal(parsed.fmax, 20);
+  assert.equal(parsed.security, 'tls');
+
+  const { parseXhttpInBodyFrame } = await import('../src/fastpath.js');
+  const dummyPkt = new Uint8Array(64).fill(0xab);
+  const frame = new Uint8Array(4 + dummyPkt.length + 5);
+  frame[0] = 0x4d;
+  frame[1] = 0x53;
+  frame[2] = (dummyPkt.length >> 8) & 0xff;
+  frame[3] = dummyPkt.length & 0xff;
+  frame.set(dummyPkt, 4);
+  frame.set([1, 2, 3, 4, 5], 4 + dummyPkt.length);
+  const res = parseXhttpInBodyFrame(frame);
+  assert.equal(res.packet.length, 64);
+  assert.equal(res.remainder.length, 5);
+  assert.equal(parseXhttpInBodyFrame(new Uint8Array([0x00, 0x01, 0x02, 0x03])).invalid, true);
+});

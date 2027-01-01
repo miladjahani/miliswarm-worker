@@ -120,10 +120,13 @@ export function formatMiliURI(opts) {
     uuid,
     host,
     port = 443,
-    mode = 'fast',
+    mode = 'auto',
+    path = '',
+    security = '',
+    xpad = '',
     frag = true,
-    fmin = 20,
-    fmax = 60,
+    fmin = 10,
+    fmax = 20,
     fdelay = 10,
     edge = '',
     sni = '',
@@ -132,6 +135,9 @@ export function formatMiliURI(opts) {
   } = opts;
   const params = new URLSearchParams();
   params.set('mode', mode);
+  if (path) params.set('path', path);
+  if (security === 'none') params.set('security', 'none');
+  if (xpad) params.set('xpad', xpad);
   params.set('frag', frag ? '1' : '0');
   if (frag) {
     params.set('fmin', String(fmin));
@@ -156,15 +162,39 @@ export function parseMiliURI(raw) {
   const port = u.port ? parseInt(u.port, 10) : 443;
   if (!uuid || !host) throw new Error('missing uuid or host');
   const q = u.searchParams;
-  const mode = (q.get('mode') || 'fast').toLowerCase();
+  const mode = (q.get('mode') || 'auto').toLowerCase();
+  const path = (q.get('path') || '').trim();
+  const security = (q.get('security') || ([80, 8080, 8880, 2052, 2082, 2086, 2095].includes(port) ? 'none' : 'tls')).toLowerCase();
+  const xpad = (q.get('xpad') || q.get('xPaddingBytes') || '').trim();
   const fragRaw = q.get('frag');
   const frag = fragRaw === null ? true : (fragRaw === '1' || fragRaw.toLowerCase() === 'true');
-  const fmin = parseInt(q.get('fmin') || '20', 10) || 20;
-  const fmax = parseInt(q.get('fmax') || '60', 10) || 60;
+  const fmin = parseInt(q.get('fmin') || '10', 10) || 10;
+  const fmax = parseInt(q.get('fmax') || '20', 10) || 20;
   const fdelay = parseInt(q.get('fdelay') || '10', 10) || 10;
   const edge = (q.get('edge') || '').trim();
   const sni = (q.get('sni') || '').trim();
   const relay = (q.get('relay') || q.get('fb') || '').trim();
   const name = u.hash ? decodeURIComponent(u.hash.slice(1)) : 'MiLi-Swarm';
-  return { uuid, host, port, mode, frag, fmin, fmax, fdelay, edge, sni, relay, name };
+  return { uuid, host, port, mode, path, security, xpad, frag, fmin, fmax, fdelay, edge, sni, relay, name };
+}
+
+export const SWARM_XHTTP_MAGIC_0 = 0x4d; // 'M'
+export const SWARM_XHTTP_MAGIC_1 = 0x53; // 'S'
+
+export function parseXhttpInBodyFrame(buf) {
+  if (!buf || buf.byteLength < 4) return { incomplete: true };
+  if (buf[0] !== SWARM_XHTTP_MAGIC_0 || buf[1] !== SWARM_XHTTP_MAGIC_1) {
+    return { invalid: true };
+  }
+  const pktLen = (buf[2] << 8) | buf[3];
+  if (pktLen < 39 || pktLen > 16384) {
+    return { invalid: true };
+  }
+  if (buf.byteLength < 4 + pktLen) {
+    return { incomplete: true };
+  }
+  return {
+    packet: buf.subarray(4, 4 + pktLen),
+    remainder: buf.subarray(4 + pktLen),
+  };
 }

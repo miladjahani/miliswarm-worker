@@ -3,6 +3,7 @@
 
 import { connect } from 'cloudflare:sockets';
 import { b64UrlDecodeAny, createHeadMasker, verifyFastPathEarlyData } from './fastpath.js';
+import { handleH2StreamRequest, handleXhttpStreamRequest } from './h2stream.js';
 import {
   CAPS,
   CMD,
@@ -639,17 +640,29 @@ export default {
     const url = new URL(request.url);
     const uuidStr = env.UUID || '550e8400-e29b-41d4-a716-446655440000';
 
-    // MiLi-Swarm v1.3 Mode B: Full-Duplex HTTP/2 Streaming POST (no WebSocket upgrade)
-    const clientToken = request.headers.get('x-client-token');
-    if (request.method === 'POST' && clientToken) {
-      const masterSecret = await getMasterSecret(uuidStr);
-      const rawPacket = b64UrlDecodeAny(clientToken.trim());
-      if (!rawPacket) return decoyResponse(url.pathname);
-      const auth = await verifyFastPathEarlyData(masterSecret, rawPacket);
-      if (!auth) return decoyResponse(url.pathname);
-      const h2NonceHex = Array.from(auth.nonce, (b) => b.toString(16).padStart(2, '0')).join('');
-      if (!recordNonceOnce(h2NonceHex)) return decoyResponse(url.pathname);
-      return handleH2StreamRequest(request, auth, env, ctx);
+    // MiLi-Swarm v1.4 XHTTP (stream-one) & Legacy v1.3 Mode B: Full-Duplex HTTP/2 Streaming POST
+    if (request.method === 'POST') {
+      const clientToken = request.headers.get('x-client-token');
+      if (clientToken) {
+        const masterSecret = await getMasterSecret(uuidStr);
+        const rawPacket = b64UrlDecodeAny(clientToken.trim());
+        if (!rawPacket) return decoyResponse(url.pathname);
+        const auth = await verifyFastPathEarlyData(masterSecret, rawPacket);
+        if (!auth) return decoyResponse(url.pathname);
+        const h2NonceHex = Array.from(auth.nonce, (b) => b.toString(16).padStart(2, '0')).join('');
+        if (!recordNonceOnce(h2NonceHex)) return decoyResponse(url.pathname);
+        return handleH2StreamRequest(request, auth, env, ctx);
+      }
+      const ctype = (request.headers.get('content-type') || '').toLowerCase();
+      if (
+        request.body &&
+        (url.pathname.startsWith('/xhttp') ||
+          ctype.includes('application/grpc') ||
+          ctype.includes('application/octet-stream'))
+      ) {
+        const masterSecret = await getMasterSecret(uuidStr);
+        return handleXhttpStreamRequest(request, masterSecret, recordNonceOnce, env, ctx);
+      }
     }
 
     const upgrade = request.headers.get('upgrade');
