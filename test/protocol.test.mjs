@@ -305,8 +305,8 @@ test('XHTTP stream-one in-body frame parse + URI parity', async () => {
   assert.equal(parsed.mode, 'xhttp');
   assert.equal(parsed.path, '/xhttp/550e8400');
   assert.equal(parsed.xpad, '100-1000');
-  assert.equal(parsed.fmin, 10);
-  assert.equal(parsed.fmax, 20);
+  assert.equal(parsed.fmin, 20);
+  assert.equal(parsed.fmax, 60);
   assert.equal(parsed.security, 'tls');
 
   const { parseXhttpInBodyFrame } = await import('../src/fastpath.js');

@@ -120,13 +120,14 @@ export function formatMiliURI(opts) {
     uuid,
     host,
     port = 443,
-    mode = 'auto',
+    mode = 'fast',
     path = '',
     security = '',
     xpad = '',
+    alpn = '',
     frag = true,
-    fmin = 10,
-    fmax = 20,
+    fmin = 20,
+    fmax = 60,
     fdelay = 10,
     edge = '',
     sni = '',
@@ -138,6 +139,7 @@ export function formatMiliURI(opts) {
   if (path) params.set('path', path);
   if (security === 'none') params.set('security', 'none');
   if (xpad) params.set('xpad', xpad);
+  if (alpn) params.set('alpn', alpn);
   params.set('frag', frag ? '1' : '0');
   if (frag) {
     params.set('fmin', String(fmin));
@@ -162,20 +164,21 @@ export function parseMiliURI(raw) {
   const port = u.port ? parseInt(u.port, 10) : 443;
   if (!uuid || !host) throw new Error('missing uuid or host');
   const q = u.searchParams;
-  const mode = (q.get('mode') || 'auto').toLowerCase();
+  const mode = (q.get('mode') || 'fast').toLowerCase();
   const path = (q.get('path') || '').trim();
   const security = (q.get('security') || ([80, 8080, 8880, 2052, 2082, 2086, 2095].includes(port) ? 'none' : 'tls')).toLowerCase();
   const xpad = (q.get('xpad') || q.get('xPaddingBytes') || '').trim();
+  const alpn = (q.get('alpn') || '').trim();
   const fragRaw = q.get('frag');
   const frag = fragRaw === null ? true : (fragRaw === '1' || fragRaw.toLowerCase() === 'true');
-  const fmin = parseInt(q.get('fmin') || '10', 10) || 10;
-  const fmax = parseInt(q.get('fmax') || '20', 10) || 20;
+  const fmin = parseInt(q.get('fmin') || '20', 10) || 20;
+  const fmax = parseInt(q.get('fmax') || '60', 10) || 60;
   const fdelay = parseInt(q.get('fdelay') || '10', 10) || 10;
   const edge = (q.get('edge') || '').trim();
   const sni = (q.get('sni') || '').trim();
   const relay = (q.get('relay') || q.get('fb') || '').trim();
   const name = u.hash ? decodeURIComponent(u.hash.slice(1)) : 'MiLi-Swarm';
-  return { uuid, host, port, mode, path, security, xpad, frag, fmin, fmax, fdelay, edge, sni, relay, name };
+  return { uuid, host, port, mode, path, security, xpad, alpn, frag, fmin, fmax, fdelay, edge, sni, relay, name };
 }
 
 export const SWARM_XHTTP_MAGIC_0 = 0x4d; // 'M'
