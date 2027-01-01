@@ -241,8 +241,8 @@ test('Fast-Path v1.1 0-RTT early-data packet & cross-language vector', async () 
 
 test('mili:// URI format & round-trip parse parity', () => {
   const uri = formatMiliURI({
-    uuid: '570eaafe-9dc4-4901-9ebc-07f8d3c310ba',
-    host: 'miliswarm-worker.s8x3h0bhga.workers.dev',
+    uuid: '550e8400-e29b-41d4-a716-446655440000',
+    host: 'example-worker.workers.dev',
     mode: 'fast',
     frag: true,
     fmin: 20,
@@ -252,10 +252,10 @@ test('mili:// URI format & round-trip parse parity', () => {
     relay: '1.2.3.4:443,5.6.7.8:443',
     name: 'MiLi-Swarm FR',
   });
-  assert.ok(uri.startsWith('mili://570eaafe-9dc4-4901-9ebc-07f8d3c310ba@miliswarm-worker.s8x3h0bhga.workers.dev:443?'));
+  assert.ok(uri.startsWith('mili://550e8400-e29b-41d4-a716-446655440000@example-worker.workers.dev:443?'));
   const parsed = parseMiliURI(uri);
-  assert.equal(parsed.uuid, '570eaafe-9dc4-4901-9ebc-07f8d3c310ba');
-  assert.equal(parsed.host, 'miliswarm-worker.s8x3h0bhga.workers.dev');
+  assert.equal(parsed.uuid, '550e8400-e29b-41d4-a716-446655440000');
+  assert.equal(parsed.host, 'example-worker.workers.dev');
   assert.equal(parsed.port, 443);
   assert.equal(parsed.mode, 'fast');
   assert.equal(parsed.frag, true);

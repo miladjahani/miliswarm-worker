@@ -1,4 +1,4 @@
-# miliswarm-worker (Private POC)
+# miliswarm-worker
 
 سرور **MiLi-Swarm v1.0** روی Cloudflare Workers با وابستگی صفر (Zero-Dependency)، WebCrypto بومی و هسته Direct-First + Fallback.
 
